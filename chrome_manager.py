@@ -1004,47 +1004,79 @@ def manage_backups():
     else:
         log("❌ Помилка бекапу.", Colors.RED)
 
-    # Ротація: 7 щоденних + 4 тижневих (понеділки)
-    # UA: Зберігаємо останній бекап за кожен з 7 останніх днів.
-    #     Для понеділків старших за 7 днів — зберігаємо 4 тижневих.
-    #     Все інше видаляємо.
-    log("🧹 Ротація бекапів (7 щоденних + 4 тижневих)...", Colors.CYAN)
+    _rotate_backups()
+
+
+def _rotate_backups() -> None:
+    """Rotate backups: 7 daily + 4 weekly (best per ISO-week). Standard capsule policy.
+
+    UA: Алгоритм:
+        1. Групуємо файли по даті (YYYY-MM-DD з імені файлу).
+        2. Для кожної дати залишаємо лише ОСТАННІЙ файл (дублікати за день → видалити).
+        3. Daily window  (останні 7 днів включно з сьогодні): зберігаємо всі унікальні дні.
+        4. Weekly window (від 8-го до 28-го дня): для кожного ISO-тижня зберігаємо
+           НАЙНОВІШИЙ файл того тижня (не тільки понеділки — бекап міг не потрапити на пн).
+        5. Все що старше 28 днів — видаляємо.
+        6. Сьогоднішній файл НІКОЛИ не видаляємо (захист від race condition).
+    """
+    log("🧹 Ротація резервних копій (7 щоденних + 4 тижневих)...", Colors.CYAN)
     files = sorted(glob.glob(os.path.join(BACKUP_ROOT, "Chrome_Backup_*.7z")))
     today = datetime.date.today()
-    backups_by_date: dict[datetime.date, list[str]] = {}
+
+    # --- Крок 1: групуємо по даті, залишаємо лише останній файл за кожен день ---
+    backups_by_date: dict[datetime.date, str] = {}
     for f in files:
-        match = re.search(r"(\d{4}-\d{2}-\d{2})", os.path.basename(f))
-        if match:
-            d = datetime.datetime.strptime(match.group(1), "%Y-%m-%d").date()
-            backups_by_date.setdefault(d, []).append(f)
+        m = re.search(r"(\d{4}-\d{2}-\d{2})", os.path.basename(f))
+        if m:
+            d = datetime.datetime.strptime(m.group(1), "%Y-%m-%d").date()
+            if d not in backups_by_date or f > backups_by_date[d]:
+                backups_by_date[d] = f
 
-    daily_cutoff = today - datetime.timedelta(days=7)
-    weekly_cutoff = today - datetime.timedelta(weeks=4)
+    # Дублікати за той самий день (старіші) — видаляємо одразу
     deleted = 0
+    all_files_set = set(files)
+    kept_best = set(backups_by_date.values())
+    for f in all_files_set - kept_best:
+        try:
+            os.remove(f)
+            deleted += 1
+            log(f"      🗑️ {os.path.basename(f)}", Colors.YELLOW)
+        except Exception:
+            pass
 
-    for date_obj in sorted(backups_by_date.keys()):
-        file_list = sorted(backups_by_date[date_obj])
-        keep: set[str] = set()
+    # --- Крок 2: визначаємо вікна ---
+    daily_cutoff  = today - datetime.timedelta(days=7)   # включно: today-7 .. today
+    weekly_cutoff = today - datetime.timedelta(days=28)  # включно: today-28 .. today-8
 
+    # Для weekly: знаходимо найновіший файл кожного ISO-тижня у вікні
+    week_best: dict[tuple[int, int], tuple[datetime.date, str]] = {}
+    for date_obj, fpath in backups_by_date.items():
+        if weekly_cutoff <= date_obj < daily_cutoff:
+            iso_year, iso_week, _ = date_obj.isocalendar()
+            key = (iso_year, iso_week)
+            if key not in week_best or date_obj > week_best[key][0]:
+                week_best[key] = (date_obj, fpath)
+    weekly_keep: set[str] = {fpath for _, (_, fpath) in week_best.items()}
+
+    # --- Крок 3: фінальне рішення по кожному файлу ---
+    for date_obj, fpath in backups_by_date.items():
+        if date_obj == today:
+            continue  # сьогоднішній — недоторканний
         if date_obj >= daily_cutoff:
-            # Щоденна зона (7 днів): зберігаємо останній за день
-            keep.add(file_list[-1])
-        elif date_obj >= weekly_cutoff and date_obj.weekday() == 0:
-            # Тижнева зона (4 тижні): зберігаємо понеділки
-            keep.add(file_list[-1])
-        # Все інше — видаляємо
+            continue  # daily window — зберігаємо
+        if fpath in weekly_keep:
+            continue  # кращий за свій тиждень — зберігаємо
+        try:
+            os.remove(fpath)
+            deleted += 1
+            log(f"      🗑️ {os.path.basename(fpath)}", Colors.YELLOW)
+        except Exception:
+            pass
 
-        for f in file_list:
-            if f not in keep:
-                try:
-                    os.remove(f)
-                    deleted += 1
-                    log(f"   🗑️ Видалено: {os.path.basename(f)}", Colors.YELLOW)
-                except Exception:
-                    pass
-
-    if deleted == 0:
-        log("✨ Зайвих бекапів немає.", Colors.GREEN)
+    if deleted:
+        log(f"   🗑️ Видалено застарілих резервних копій: {deleted}", Colors.YELLOW)
+    else:
+        log("   ✨ Зайвих резервних копій немає.", Colors.GREEN)
 
 def get_installed_version():
     if not os.path.exists(APP_INFO): return "0.0.0.0"
